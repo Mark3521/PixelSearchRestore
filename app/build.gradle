@@ -1,0 +1,37 @@
+plugins {
+    id "com.android.application"
+}
+
+android {
+    namespace "io.github.mark3521.pixelsearchrestore"
+    compileSdk 35
+
+    defaultConfig {
+        applicationId "io.github.mark3521.pixelsearchrestore"
+        minSdk 26
+        targetSdk 35
+        versionCode 1
+        versionName "0.1.0"
+    }
+
+    buildTypes {
+        debug {
+            applicationIdSuffix ".debug"
+            versionNameSuffix "-debug"
+        }
+        release {
+            minifyEnabled false
+            shrinkResources false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}
+
+dependencies {
+    // Legacy Xposed API is still supported by LSPosed and offers broad compatibility.
+    compileOnly "de.robv.android.xposed:api:82"
+}
