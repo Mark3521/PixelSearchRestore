@@ -1,16 +1,16 @@
 # Pixel Search Restore
 
-An LSPosed module for Pixel Launcher that restores the classic bottom search-box behavior: tapping the main search area opens Pixel Launcher's own All Apps search instead of launching Google App search.
+An LSPosed module for Pixel Launcher that restores the classic bottom search-box behavior: tapping the primary Google search area opens Pixel Launcher's own All Apps search instead of Google App search.
 
-## Status
+## Target device
 
-**Experimental initial implementation** for:
-- Android API 37
-- Pixel Launcher package: `com.google.android.apps.nexuslauncher`
-- Google App package: `com.google.android.googlequicksearchbox`
-- Pixel Launcher build observed during development: versionCode `907`
+The first device tested is a Pixel 9 Pro on Android 17 DEV / API 37, with Pixel Launcher versionCode 907.
 
-The action used to open Launcher search was verified on the target device:
+Packages:
+- Launcher: `com.google.android.apps.nexuslauncher`
+- Google App: `com.google.android.googlequicksearchbox`
+
+The native Launcher action was verified on-device:
 
 ```sh
 am start -W \
@@ -19,30 +19,43 @@ am start -W \
   -n com.google.android.apps.nexuslauncher/.NexusLauncherActivity
 ```
 
-The module hooks Android's `RemoteViews.OnClickHandler` in the Launcher process. It only considers PendingIntents created by Google App and only redirects views whose resource ID or content description looks like the primary search control. Voice, microphone, Lens, camera, assistant and other controls are excluded.
+## Implementation
 
-Because Google can change the widget's internal view IDs, the hook logs matching Google-widget clicks to the Xposed log. If the search box is not redirected, share the log so the view-ID predicate can be adjusted for the installed Google App / Launcher versions.
+Android 17 uses the newer `RemoteViews.RemoteResponse` / `RemoteViews.InteractionHandler` click path. The module hooks `RemoteResponse.handleViewInteraction(View, InteractionHandler)` and the default `RemoteViews.startPendingIntent(...)` path. A legacy `RemoteViews.OnClickHandler` hook remains as a fallback for older Android versions.
+
+The hook:
+- Runs only in the Pixel Launcher process.
+- Redirects only PendingIntents created by Google App.
+- Walks up to the `AppWidgetHostView` to obtain the Launcher's host Context. RemoteViews child views may carry a provider-side Context, so using the clicked view's Context directly is unreliable.
+- Checks the clicked view and its ancestor path for search identifiers.
+- Excludes microphone, voice, Lens, camera, assistant, settings, menu, Translate, weather and other shortcut controls.
+- Logs the widget provider and view hierarchy to LSPosed for further matching if Google changes resource IDs.
+
+The hook does not disable or modify Google App components. When it cannot positively identify the primary search control, it leaves the original click untouched.
 
 ## Install
 
-1. Build or download `app-debug.apk` from the **Build APK** GitHub Actions artifact.
+1. Download `app-debug.apk` from the **Build APK** GitHub Actions artifact.
 2. Install the APK.
-3. In LSPosed, enable **Pixel Search Restore** and select scope:
+3. In LSPosed, enable **Pixel Search Restore** and select only this scope:
    `com.google.android.apps.nexuslauncher`
 4. Force-stop Pixel Launcher or reboot the device.
-5. Tap the main search area of the bottom Google search widget.
-
-No Google App components are disabled or modified. The other widget buttons should continue to use their original actions.
+5. Tap the primary search area of the bottom Google search widget.
 
 ## Diagnostics
 
-Filter the LSPosed log for:
+Filter LSPosed logs for:
 
 ```
 PixelSearchRestore
 ```
 
-The first test build logs the resource ID, content description, view class and PendingIntent creator package for clicks originating from Google App's widget. Do not share logs containing unrelated personal information.
+Useful messages:
+- `hook status modernRemoteResponse=...`: confirms which framework hook installed.
+- `Google widget interaction`: includes PendingIntent creator, widget provider and clicked view/ancestor path.
+- `redirected primary Google search click`: confirms that the original action was replaced.
+
+Share the diagnostics after tapping the search area if it still opens Google App. Remove unrelated private log entries before sharing.
 
 ## Build
 
@@ -60,8 +73,8 @@ Output:
 app/build/outputs/apk/debug/app-debug.apk
 ```
 
-## Compatibility notes
+## Compatibility
 
-- This is a legacy Xposed API module (`de.robv.android.xposed:api:82`) for broad LSPosed compatibility.
-- It targets the Launcher process only; do not add Google App to LSPosed scope.
-- The widget click hook is deliberately conservative. A mismatched resource ID will be logged but not redirected, rather than redirecting microphone or Lens actions accidentally.
+- Uses the legacy Xposed API (`de.robv.android.xposed:api:82`), supported by LSPosed.
+- The module scope should remain limited to Pixel Launcher.
+- Google may change widget view IDs, descriptions or click routing in future updates; diagnostic logs are used to adjust the target predicate safely.
