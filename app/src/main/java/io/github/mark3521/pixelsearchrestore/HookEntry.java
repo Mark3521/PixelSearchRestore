@@ -57,11 +57,9 @@ public final class HookEntry extends XposedModule {
         log(Log.INFO, TAG, "Installing hooks in " + param.getPackageName());
 
         boolean modernHook = installRemoteResponseHook(classLoader);
-        boolean startHook = installStartPendingIntentHook(classLoader);
         boolean legacyHook = installLegacyHook(classLoader);
 
         log(Log.INFO, TAG, "Hook status modernRemoteResponse=" + modernHook
-                + ", remoteViewsStartPendingIntent=" + startHook
                 + ", legacyOnClickHandler=" + legacyHook);
     }
 
@@ -101,32 +99,6 @@ public final class HookEntry extends XposedModule {
             return true;
         } catch (Throwable error) {
             log(Log.WARN, TAG, "Modern RemoteResponse hook unavailable", error);
-            return false;
-        }
-    }
-
-    private boolean installStartPendingIntentHook(ClassLoader classLoader) {
-        try {
-            Class<?> remoteViewsClass = classLoader.loadClass("android.widget.RemoteViews");
-            Method method = remoteViewsClass.getDeclaredMethod(
-                    "startPendingIntent", View.class, PendingIntent.class, Pair.class);
-            method.setAccessible(true);
-
-            hook(method).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
-                View view = (View) chain.getArg(0);
-                PendingIntent pendingIntent = (PendingIntent) chain.getArg(1);
-                if (view != null && pendingIntent != null
-                        && redirectIfPrimarySearch(view, pendingIntent,
-                        "RemoteViews.startPendingIntent")) {
-                    return Boolean.TRUE;
-                }
-                return chain.proceed();
-            });
-
-            log(Log.INFO, TAG, "Installed RemoteViews.startPendingIntent");
-            return true;
-        } catch (Throwable error) {
-            log(Log.WARN, TAG, "RemoteViews.startPendingIntent hook unavailable", error);
             return false;
         }
     }
