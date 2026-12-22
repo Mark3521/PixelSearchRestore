@@ -5,26 +5,26 @@ import android.appwidget.AppWidgetHostView;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.util.Log;
 import android.util.Pair;
 import android.view.View;
 import android.view.ViewParent;
 
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.Locale;
 
-import de.robv.android.xposed.IXposedHookLoadPackage;
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
+import io.github.libxposed.api.XposedModule;
+import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 
 /**
  * Restores the classic Pixel Launcher bottom-search behavior by redirecting
  * the Google Search widget's primary search click to Launcher All Apps search.
  *
- * Android 17/API 37 uses RemoteViews.RemoteResponse + InteractionHandler.
- * Older Android releases used RemoteViews.OnClickHandler.
+ * Uses the modern libxposed API. Android 17/API 37 routes RemoteViews clicks
+ * through RemoteResponse + InteractionHandler; older paths remain fallbacks.
  */
-public final class HookEntry implements IXposedHookLoadPackage {
+public final class HookEntry extends XposedModule {
     private static final String TAG = "PixelSearchRestore";
     private static final String LAUNCHER_PACKAGE = "com.google.android.apps.nexuslauncher";
     private static final String GOOGLE_APP_PACKAGE = "com.google.android.googlequicksearchbox";
@@ -33,167 +33,147 @@ public final class HookEntry implements IXposedHookLoadPackage {
     private static final String OPEN_DRAWER_SEARCH_ACTION =
             "launcher.intent_action_all_apps_toggle";
 
+    private boolean hooksInstalled;
+
     @Override
-    public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) {
-        if (!LAUNCHER_PACKAGE.equals(lpparam.packageName)) {
+    public void onModuleLoaded(ModuleLoadedParam param) {
+        log(Log.INFO, TAG, "Loaded in process=" + param.getProcessName()
+                + "; framework=" + getFrameworkName()
+                + " " + getFrameworkVersion()
+                + "; API=" + getApiVersion());
+    }
+
+    @Override
+    public void onPackageReady(PackageReadyParam param) {
+        if (!LAUNCHER_PACKAGE.equals(param.getPackageName())) {
             return;
         }
+        if (hooksInstalled) {
+            return;
+        }
+        hooksInstalled = true;
 
-        XposedBridge.log(TAG + ": loaded in " + lpparam.packageName
-                + ", process=" + lpparam.processName);
+        ClassLoader classLoader = param.getClassLoader();
+        log(Log.INFO, TAG, "Installing hooks in " + param.getPackageName());
 
-        boolean modernHook = installRemoteResponseHook(lpparam);
-        boolean startHook = installStartPendingIntentHook(lpparam);
-        boolean legacyHook = installLegacyHook(lpparam);
+        boolean modernHook = installRemoteResponseHook(classLoader);
+        boolean startHook = installStartPendingIntentHook(classLoader);
+        boolean legacyHook = installLegacyHook(classLoader);
 
-        XposedBridge.log(TAG + ": hook status modernRemoteResponse=" + modernHook
+        log(Log.INFO, TAG, "Hook status modernRemoteResponse=" + modernHook
                 + ", remoteViewsStartPendingIntent=" + startHook
                 + ", legacyOnClickHandler=" + legacyHook);
     }
 
-    /**
-     * Android 12+ RemoteViews click path. Android 17's framework no longer
-     * exposes the old OnClickHandler class; it routes clicks through
-     * RemoteResponse.handleViewInteraction(View, InteractionHandler).
-     */
-    private static boolean installRemoteResponseHook(
-            final XC_LoadPackage.LoadPackageParam lpparam) {
+    private boolean installRemoteResponseHook(ClassLoader classLoader) {
         try {
-            Class<?> responseClass = XposedHelpers.findClass(
-                    "android.widget.RemoteViews$RemoteResponse", lpparam.classLoader);
-            Class<?> handlerClass = XposedHelpers.findClass(
-                    "android.widget.RemoteViews$InteractionHandler", lpparam.classLoader);
+            Class<?> responseClass = classLoader.loadClass(
+                    "android.widget.RemoteViews$RemoteResponse");
+            Class<?> handlerClass = classLoader.loadClass(
+                    "android.widget.RemoteViews$InteractionHandler");
+            Method method = responseClass.getDeclaredMethod(
+                    "handleViewInteraction", View.class, handlerClass);
+            method.setAccessible(true);
 
-            XposedHelpers.findAndHookMethod(
-                    responseClass,
-                    "handleViewInteraction",
-                    View.class,
-                    handlerClass,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            View view = (View) param.args[0];
-                            if (view == null) {
-                                return;
-                            }
+            hook(method).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                View view = (View) chain.getArg(0);
+                if (view == null) {
+                    return chain.proceed();
+                }
 
-                            PendingIntent pendingIntent = null;
-                            try {
-                                Object value = XposedHelpers.getObjectField(
-                                        param.thisObject, "mPendingIntent");
-                                if (value instanceof PendingIntent) {
-                                    pendingIntent = (PendingIntent) value;
-                                }
-                            } catch (Throwable error) {
-                                XposedBridge.log(TAG
-                                        + ": cannot read RemoteResponse.mPendingIntent: "
-                                        + error);
-                            }
+                PendingIntent pendingIntent = getPendingIntent(chain.getThisObject());
+                if (pendingIntent == null) {
+                    log(Log.DEBUG, TAG, "RemoteResponse click has no direct PendingIntent"
+                            + "; view=" + describeViewPath(view));
+                    return chain.proceed();
+                }
 
-                            if (pendingIntent == null) {
-                                // Collection widgets may combine a fill-in Intent with
-                                // an ancestor PendingIntent template. The secondary
-                                // startPendingIntent hook handles that resolved path.
-                                XposedBridge.log(TAG
-                                        + ": RemoteResponse click has no direct PendingIntent"
-                                        + "; view=" + describeViewPath(view));
-                                return;
-                            }
+                if (redirectIfPrimarySearch(view, pendingIntent,
+                        "RemoteResponse.handleViewInteraction")) {
+                    // The original method is void; do not invoke the Google App action.
+                    return null;
+                }
+                return chain.proceed();
+            });
 
-                            if (redirectIfPrimarySearch(view, pendingIntent,
-                                    "RemoteResponse.handleViewInteraction")) {
-                                // This method is void. Suppress the original handler so
-                                // the Google App PendingIntent is not launched as well.
-                                param.setResult(null);
-                            }
-                        }
-                    });
-
-            XposedBridge.log(TAG
-                    + ": installed RemoteViews.RemoteResponse.handleViewInteraction hook");
+            log(Log.INFO, TAG,
+                    "Installed RemoteViews.RemoteResponse.handleViewInteraction");
             return true;
         } catch (Throwable error) {
-            XposedBridge.log(TAG
-                    + ": modern RemoteResponse hook unavailable: " + error);
+            log(Log.WARN, TAG, "Modern RemoteResponse hook unavailable", error);
             return false;
         }
     }
 
-    /**
-     * Secondary Android 12+ path. The framework's default AppWidgetHostView
-     * InteractionHandler eventually calls this static method with the resolved
-     * PendingIntent, including collection-item templates.
-     */
-    private static boolean installStartPendingIntentHook(
-            final XC_LoadPackage.LoadPackageParam lpparam) {
+    private boolean installStartPendingIntentHook(ClassLoader classLoader) {
         try {
-            Class<?> remoteViewsClass = XposedHelpers.findClass(
-                    "android.widget.RemoteViews", lpparam.classLoader);
+            Class<?> remoteViewsClass = classLoader.loadClass("android.widget.RemoteViews");
+            Method method = remoteViewsClass.getDeclaredMethod(
+                    "startPendingIntent", View.class, PendingIntent.class, Pair.class);
+            method.setAccessible(true);
 
-            XposedHelpers.findAndHookMethod(
-                    remoteViewsClass,
-                    "startPendingIntent",
-                    View.class,
-                    PendingIntent.class,
-                    Pair.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            View view = (View) param.args[0];
-                            PendingIntent pendingIntent = (PendingIntent) param.args[1];
+            hook(method).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                View view = (View) chain.getArg(0);
+                PendingIntent pendingIntent = (PendingIntent) chain.getArg(1);
+                if (view != null && pendingIntent != null
+                        && redirectIfPrimarySearch(view, pendingIntent,
+                        "RemoteViews.startPendingIntent")) {
+                    return Boolean.TRUE;
+                }
+                return chain.proceed();
+            });
 
-                            if (view != null && pendingIntent != null
-                                    && redirectIfPrimarySearch(view, pendingIntent,
-                                    "RemoteViews.startPendingIntent")) {
-                                // startPendingIntent returns boolean.
-                                param.setResult(Boolean.TRUE);
-                            }
-                        }
-                    });
-
-            XposedBridge.log(TAG + ": installed RemoteViews.startPendingIntent hook");
+            log(Log.INFO, TAG, "Installed RemoteViews.startPendingIntent");
             return true;
         } catch (Throwable error) {
-            XposedBridge.log(TAG
-                    + ": RemoteViews.startPendingIntent hook unavailable: " + error);
+            log(Log.WARN, TAG, "RemoteViews.startPendingIntent hook unavailable", error);
             return false;
         }
     }
 
-    /** Compatibility fallback for older Android versions. */
-    private static boolean installLegacyHook(
-            final XC_LoadPackage.LoadPackageParam lpparam) {
+    private boolean installLegacyHook(ClassLoader classLoader) {
         try {
-            Class<?> clickHandlerClass = XposedHelpers.findClass(
-                    "android.widget.RemoteViews$OnClickHandler", lpparam.classLoader);
+            Class<?> clickHandlerClass = classLoader.loadClass(
+                    "android.widget.RemoteViews$OnClickHandler");
+            Method method = clickHandlerClass.getDeclaredMethod(
+                    "onClickHandler", View.class, PendingIntent.class, Intent.class);
+            method.setAccessible(true);
 
-            XposedHelpers.findAndHookMethod(
-                    clickHandlerClass,
-                    "onClickHandler",
-                    View.class,
-                    PendingIntent.class,
-                    Intent.class,
-                    new XC_MethodHook() {
-                        @Override
-                        protected void beforeHookedMethod(MethodHookParam param) {
-                            View view = (View) param.args[0];
-                            PendingIntent pendingIntent = (PendingIntent) param.args[1];
+            hook(method).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
+                View view = (View) chain.getArg(0);
+                PendingIntent pendingIntent = (PendingIntent) chain.getArg(1);
+                if (view != null && pendingIntent != null
+                        && redirectIfPrimarySearch(view, pendingIntent,
+                        "RemoteViews.OnClickHandler")) {
+                    return Boolean.TRUE;
+                }
+                return chain.proceed();
+            });
 
-                            if (view != null && pendingIntent != null
-                                    && redirectIfPrimarySearch(view, pendingIntent,
-                                    "RemoteViews.OnClickHandler")) {
-                                param.setResult(Boolean.TRUE);
-                            }
-                        }
-                    });
-
-            XposedBridge.log(TAG + ": installed legacy RemoteViews.OnClickHandler hook");
+            log(Log.INFO, TAG, "Installed legacy RemoteViews.OnClickHandler");
             return true;
         } catch (Throwable error) {
-            XposedBridge.log(TAG
-                    + ": legacy OnClickHandler not present (normal on Android 17): "
-                    + error.getClass().getSimpleName());
+            log(Log.DEBUG, TAG, "Legacy OnClickHandler unavailable (expected on Android 17)",
+                    error);
             return false;
+        }
+    }
+
+    private PendingIntent getPendingIntent(Object remoteResponse) {
+        if (remoteResponse == null) {
+            return null;
+        }
+        try {
+            Field field = findField(remoteResponse.getClass(), "mPendingIntent");
+            if (field == null) {
+                return null;
+            }
+            field.setAccessible(true);
+            Object value = field.get(remoteResponse);
+            return value instanceof PendingIntent ? (PendingIntent) value : null;
+        } catch (Throwable error) {
+            log(Log.WARN, TAG, "Cannot read RemoteResponse.mPendingIntent", error);
+            return null;
         }
     }
 
@@ -201,14 +181,13 @@ public final class HookEntry implements IXposedHookLoadPackage {
      * Returns true only after successfully starting the Launcher's native
      * All Apps search. The original PendingIntent is left untouched on failure.
      */
-    private static boolean redirectIfPrimarySearch(
+    private boolean redirectIfPrimarySearch(
             View clickedView, PendingIntent pendingIntent, String hookPoint) {
         final String creatorPackage;
         try {
             creatorPackage = pendingIntent.getCreatorPackage();
         } catch (Throwable error) {
-            XposedBridge.log(TAG + ": " + hookPoint
-                    + " cannot read PendingIntent creator: " + error);
+            log(Log.WARN, TAG, hookPoint + " cannot read PendingIntent creator", error);
             return false;
         }
 
@@ -218,14 +197,14 @@ public final class HookEntry implements IXposedHookLoadPackage {
 
         Context launcherContext = findLauncherHostContext(clickedView);
         if (launcherContext == null) {
-            XposedBridge.log(TAG + ": Google PendingIntent found but no Launcher host context"
+            log(Log.WARN, TAG, "Google PendingIntent found but no Launcher host context"
                     + "; hook=" + hookPoint
                     + "; viewPath=" + describeViewPath(clickedView));
             return false;
         }
 
         String viewPath = describeViewPath(clickedView);
-        XposedBridge.log(TAG + ": Google widget interaction"
+        log(Log.INFO, TAG, "Google widget interaction"
                 + "; hook=" + hookPoint
                 + "; creator=" + creatorPackage
                 + "; host=" + launcherContext.getPackageName()
@@ -233,7 +212,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 + "; viewPath=" + viewPath);
 
         if (!isPrimarySearchTarget(viewPath)) {
-            XposedBridge.log(TAG + ": left non-primary Google widget control unchanged");
+            log(Log.DEBUG, TAG, "Left non-primary Google widget control unchanged");
             return false;
         }
 
@@ -245,12 +224,11 @@ public final class HookEntry implements IXposedHookLoadPackage {
             searchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
 
             launcherContext.startActivity(searchIntent);
-            XposedBridge.log(TAG
-                    + ": redirected primary Google search click to Launcher All Apps search");
+            log(Log.INFO, TAG,
+                    "Redirected primary Google search click to Launcher All Apps search");
             return true;
         } catch (Throwable error) {
-            XposedBridge.log(TAG + ": redirect failed; original PendingIntent will run: "
-                    + error);
+            log(Log.ERROR, TAG, "Redirect failed; original PendingIntent will run", error);
             return false;
         }
     }
@@ -259,7 +237,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
      * RemoteViews child views can carry a provider-side Context. The host view
      * itself carries the Launcher's Context, so use it to start the Activity.
      */
-    private static Context findLauncherHostContext(View view) {
+    private Context findLauncherHostContext(View view) {
         View current = view;
         for (int depth = 0; current != null && depth < 32; depth++) {
             if (current instanceof AppWidgetHostView) {
@@ -279,20 +257,26 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 && LAUNCHER_PACKAGE.equals(viewContext.getPackageName())) {
             return viewContext;
         }
-
         return null;
     }
 
-    private static String getWidgetProviderPackage(View view) {
+    private String getWidgetProviderPackage(View view) {
         View current = view;
         for (int depth = 0; current != null && depth < 32; depth++) {
             if (current instanceof AppWidgetHostView) {
                 try {
-                    Object info = XposedHelpers.getObjectField(current, "mInfo");
-                    if (info != null) {
-                        Object provider = XposedHelpers.getObjectField(info, "provider");
-                        if (provider instanceof ComponentName) {
-                            return ((ComponentName) provider).getPackageName();
+                    Field infoField = findField(current.getClass(), "mInfo");
+                    if (infoField != null) {
+                        infoField.setAccessible(true);
+                        Object info = infoField.get(current);
+                        Field providerField = info == null
+                                ? null : findField(info.getClass(), "provider");
+                        if (providerField != null) {
+                            providerField.setAccessible(true);
+                            Object provider = providerField.get(info);
+                            if (provider instanceof ComponentName) {
+                                return ((ComponentName) provider).getPackageName();
+                            }
                         }
                     }
                 } catch (Throwable ignored) {
@@ -307,8 +291,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
         return "not-an-AppWidgetHostView";
     }
 
-    /** Build diagnostics from the clicked view through its widget host. */
-    private static String describeViewPath(View view) {
+    private String describeViewPath(View view) {
         StringBuilder result = new StringBuilder();
         View current = view;
 
@@ -328,19 +311,17 @@ public final class HookEntry implements IXposedHookLoadPackage {
             ViewParent parent = current.getParent();
             current = parent instanceof View ? (View) parent : null;
         }
-
         return result.toString();
     }
 
-    private static String getViewIdName(View view) {
+    private String getViewIdName(View view) {
         int id = view.getId();
         if (id == View.NO_ID) {
             return "";
         }
 
         try {
-            return view.getResources().getResourceName(id)
-                    .toLowerCase(Locale.ROOT);
+            return view.getResources().getResourceName(id).toLowerCase(Locale.ROOT);
         } catch (Throwable ignored) {
             try {
                 return view.getResources().getResourceEntryName(id)
@@ -351,7 +332,7 @@ public final class HookEntry implements IXposedHookLoadPackage {
         }
     }
 
-    private static boolean isPrimarySearchTarget(String viewPath) {
+    private boolean isPrimarySearchTarget(String viewPath) {
         String target = viewPath.toLowerCase(Locale.ROOT);
 
         // Dedicated Google App controls must retain their original behavior.
@@ -371,5 +352,18 @@ public final class HookEntry implements IXposedHookLoadPackage {
                 || target.contains("検索")
                 || target.contains("qsb")
                 || target.contains("query");
+    }
+
+    private static Field findField(Class<?> type, String name) {
+        for (Class<?> current = type;
+             current != null && current != Object.class;
+             current = current.getSuperclass()) {
+            try {
+                return current.getDeclaredField(name);
+            } catch (NoSuchFieldException ignored) {
+                // Continue through the class hierarchy.
+            }
+        }
+        return null;
     }
 }
